@@ -1,0 +1,158 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8"/>
+  <title>CSE406 Vault</title>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/ethers/6.7.0/ethers.umd.min.js"></script>
+  <style>
+    body { font-family: monospace; max-width: 500px; margin: 40px auto; padding: 0 1rem; }
+    h2 { margin-bottom: 0.25rem; }
+    hr { margin: 1.5rem 0; }
+    label { display: block; margin-bottom: 0.25rem; font-size: 0.85rem; }
+    input { width: 100%; padding: 0.4rem; margin-bottom: 0.5rem; font-family: monospace; box-sizing: border-box; }
+    button { padding: 0.5rem 1rem; font-family: monospace; cursor: pointer; margin-right: 0.5rem; }
+    #status { margin-top: 1rem; font-size: 0.85rem; color: #333; white-space: pre-wrap; }
+    table { width: 100%; border-collapse: collapse; margin-top: 0.5rem; }
+    td { padding: 0.3rem 0; font-size: 0.85rem; }
+    td:first-child { color: #555; width: 55%; }
+  </style>
+</head>
+<body>
+
+<h2>CSE406 DeFi Vault</h2>
+<button onclick="connect()">Connect Wallet</button>
+<div id="wallet" style="font-size:0.8rem;margin-top:0.5rem;color:#555"></div>
+
+<hr>
+
+<h3>Balances</h3>
+<table>
+  <tr><td>CSE406 Token</td><td id="b-ft">—</td></tr>
+  <tr><td>Vault Shares</td><td id="b-shares">—</td></tr>
+  <tr><td>Redeemable Value</td><td id="b-redeem">—</td></tr>
+  <tr><td>Governance NFT</td><td id="b-nft">—</td></tr>
+  <tr id="admin-row" style="display:none"><td>Admin CSE406 (fees)</td><td id="b-admin">—</td></tr>
+</table>
+
+<hr>
+
+<h3>Deposit</h3>
+<label>Amount (CSE406)</label>
+<input type="number" id="dep-amt" placeholder="0.0"/>
+<button onclick="deposit()">Deposit</button>
+
+<hr>
+
+<h3>Withdraw</h3>
+<label>Shares to redeem</label>
+<input type="number" id="with-amt" placeholder="0.0"/>
+<button onclick="withdraw()">Withdraw</button>
+
+<div id="status">Not connected.</div>
+
+<script>
+  const FT_ADDRESS    = "0x2589e31c6257460e2e873ac57f45ec993d540def";
+  const VAULT_ADDRESS = "0x0b6cb113f6305ff01e7448112403d8930e57bd50";
+  const ADMIN_ADDRESS = "0xaD7eA5046AaE4bEFEe3B2598370A3C15cb8D53F6";
+
+  const FT_ABI = [
+    "function balanceOf(address) view returns (uint256)",
+    "function approve(address, uint256) returns (bool)",
+    "function allowance(address, address) view returns (uint256)",
+    "function decimals() view returns (uint8)"
+  ];
+
+  const VAULT_ABI = [
+    "function deposit(uint256 _amount) external",
+    "function withdraw(uint256 _shares) external",
+    "function balanceOf(address) view returns (uint256)",
+    "function totalAssets() view returns (uint256)",
+    "function isMember(address) view returns (bool)",
+    "function sharesToAssets(uint256) view returns (uint256)",
+    "function feePercent() view returns (uint256)"
+  ];
+
+  let provider, signer, userAddress, ftContract, vaultContract;
+  let decimals = 18;
+
+  async function connect() {
+    if (!window.ethereum) { alert("Install MetaMask first."); return; }
+    provider      = new ethers.BrowserProvider(window.ethereum);
+    signer        = await provider.getSigner();
+    userAddress   = await signer.getAddress();
+    ftContract    = new ethers.Contract(FT_ADDRESS,    FT_ABI,    signer);
+    vaultContract = new ethers.Contract(VAULT_ADDRESS, VAULT_ABI, signer);
+    decimals      = await ftContract.decimals();
+
+    const isAdmin = userAddress.toLowerCase() === ADMIN_ADDRESS.toLowerCase();
+    document.getElementById("wallet").textContent = userAddress + (isAdmin ? " [ADMIN]" : "");
+    if (isAdmin) document.getElementById("admin-row").style.display = "";
+
+    await refresh();
+    setInterval(refresh, 15000);
+  }
+
+  async function refresh() {
+    if (!userAddress) return;
+    try {
+      const ftBal     = await ftContract.balanceOf(userAddress);
+      const shares    = await vaultContract.balanceOf(userAddress);
+      const isMem     = await vaultContract.isMember(userAddress);
+      const redeemRaw = shares > 0n ? await vaultContract.sharesToAssets(shares) : 0n;
+
+      document.getElementById("b-ft").textContent     = fmt(ftBal) + " CSE406";
+      document.getElementById("b-shares").textContent = fmt(shares);
+      document.getElementById("b-redeem").textContent = fmt(redeemRaw) + " CSE406";
+      document.getElementById("b-nft").textContent    = isMem ? "Yes (Member)" : "No";
+
+      if (userAddress.toLowerCase() === ADMIN_ADDRESS.toLowerCase()) {
+        const adminBal = await ftContract.balanceOf(ADMIN_ADDRESS);
+        document.getElementById("b-admin").textContent = fmt(adminBal) + " CSE406";
+      }
+    } catch(e) { log("Refresh error: " + e.message); }
+  }
+
+  async function deposit() {
+    const val = document.getElementById("dep-amt").value.trim();
+    if (!val || Number(val) <= 0) { log("Enter a valid amount."); return; }
+    try {
+      const amount    = ethers.parseUnits(val, decimals);
+      const allowance = await ftContract.allowance(userAddress, VAULT_ADDRESS);
+      if (allowance < amount) {
+        log("Approving...");
+        const tx = await ftContract.approve(VAULT_ADDRESS, amount);
+        await tx.wait();
+      }
+      log("Depositing...");
+      const tx = await vaultContract.deposit(amount);
+      await tx.wait();
+      document.getElementById("dep-amt").value = "";
+      log("Deposit successful.");
+      await refresh();
+    } catch(e) { log("Error: " + (e.reason || e.message)); }
+  }
+
+  async function withdraw() {
+    const val = document.getElementById("with-amt").value.trim();
+    if (!val || Number(val) <= 0) { log("Enter a valid share amount."); return; }
+    try {
+      const shares = ethers.parseUnits(val, decimals);
+      log("Withdrawing...");
+      const tx = await vaultContract.withdraw(shares);
+      await tx.wait();
+      document.getElementById("with-amt").value = "";
+      log("Withdrawal successful. Fee sent to admin.");
+      await refresh();
+    } catch(e) { log("Error: " + (e.reason || e.message)); }
+  }
+
+  function fmt(raw) {
+    return parseFloat(ethers.formatUnits(raw, decimals)).toFixed(4);
+  }
+
+  function log(msg) {
+    document.getElementById("status").textContent = msg;
+  }
+</script>
+</body>
+</html>
